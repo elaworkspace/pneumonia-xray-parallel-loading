@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Tabel 'Sebelum vs Sesudah optimasi' untuk laporan.
-Pakai:  python compare_before_after.py --before results_before --after results_after
-Kolom: Execution Time, Throughput, Peak RAM/RSS, Peak VRAM, Status (berhasil/gagal)."""
+
 import argparse
 from pathlib import Path
 
