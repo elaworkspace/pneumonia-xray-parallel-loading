@@ -1,28 +1,5 @@
 #!/usr/bin/env python3
-"""
-Case Study OS: Concurrent & Parallel AI Workloads pada satu GPU
-Topik OS: Concurrency (didukung Scheduling & Memory Management)
 
-Skenario  : Inference deteksi pneumonia (ResNet18, Chest X-Ray) di ruang radiologi.
-            1 task URGENT (IGD, latency-critical) + N task BATCH (screening massal)
-            berbagi SATU GPU.
-
-Strategi  : sequential      - satu per satu, FIFO (baseline)
-            threads         - 1 thread/task, 1 CUDA context, CUDA stream per task (urgent = high priority)
-            threads_prio    - threads + PriorityGate (semaphore berprioritas, + aging opsional)
-            processes       - 1 proses/task (CUDA context sendiri), prioritas OS (nice / priority class)
-            processes_prio  - processes + admission control berprioritas di parent (maks proc_slots proses)
-
-Suite     : strategies | optimize | faults | all
-            optimize : tangga optimasi VRAM (batch, AMP, share model, inference_mode, dedup, empty_cache)
-            faults   : injeksi kegagalan (input rusak, CUDA OOM sungguhan, error fatal) + failure handling
-
-Mekanisme : queue.Queue (hasil), threading.Lock (cache bersama), PriorityGate (semaphore berprioritas),
-            adaptive batch + CPU fallback saat OOM, status/error-flag per task.
-
-Pakai     : python gpu_concurrency.py --suite all --data_root chest_xray --repeats 3
-            python gpu_concurrency.py --suite strategies --repeats 1 --images_batch 512      # smoke test
-"""
 import argparse, collections, contextlib, copy, gc, heapq, json, math, multiprocessing as mp, os
 import platform, queue, random, subprocess, sys, tempfile, threading, time
 from pathlib import Path
@@ -33,7 +10,7 @@ import psutil
 try:
     import torch
     import torchvision.models as tvm
-except ImportError:  # modul tetap bisa di-import (mis. untuk uji plumbing tanpa torch)
+except ImportError:  
     torch, tvm = None, None
 
 try:
@@ -50,7 +27,7 @@ RANK = {"ok": 0, "degraded": 1, "fallback_cpu": 2, "failed": 3}
 
 
 # ----------------------------------------------------------------------------
-# Data: cache citra ter-preprocess (uint8) -> np.load(mmap) => dibagi lewat page cache OS
+# Data: cache citra ter-preprocess (uint8) -> np.load(mmap) 
 # ----------------------------------------------------------------------------
 def prepare_cache(data_root, n, out_dir, synthetic=False, seed=42):
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
@@ -86,7 +63,7 @@ def build_specs(cfg):
 
 
 # ----------------------------------------------------------------------------
-# Sinkronisasi: semaphore berprioritas (+aging) = penjadwal kooperatif di level aplikasi
+# Sinkronisasi: semaphore berprioritas (+aging) 
 # ----------------------------------------------------------------------------
 class PriorityGate:
     """Counting semaphore dengan antrean berprioritas. Angka prioritas lebih kecil = lebih penting.
@@ -238,7 +215,7 @@ def get_cpu_model(shared, model):
 
 
 def set_os_priority(level):
-    """Prioritas PROSES di OS (mempengaruhi penjadwalan CPU, BUKAN penjadwalan kernel GPU)."""
+    
     try:
         p = psutil.Process()
         if os.name == "nt":
@@ -248,7 +225,7 @@ def set_os_priority(level):
             try:
                 p.nice({"high": -5, "normal": 0, "low": 5}[level])
             except (psutil.AccessDenied, PermissionError):
-                p.nice(5 if level == "low" else 0)  # tanpa root: hanya bisa menurunkan prioritas batch
+                p.nice(5 if level == "low" else 0)  
         return f"{level}:{p.nice()}"
     except Exception as e:
         return f"n/a({type(e).__name__})"
@@ -293,7 +270,7 @@ def run_task(spec, cfg, shared, t0):
                 model = build_model(cfg["model"], "cpu")
                 rec["status"] = worse(rec["status"], "fallback_cpu"); rec["error"] = "OOM saat init model -> CPU"
             if cuda:
-                with torch.inference_mode():  # warm-up cuDNN/context (dihitung sebagai startup)
+                with torch.inference_mode():  # warm-up cuDNN/context 
                     model(torch.zeros(1, 3, IMG, IMG, device=dev))
         rec["startup_s"] = time.time() - spec.get("launch_ts", time.time())
         rec["start_s"] = time.time() - t0
@@ -315,7 +292,7 @@ def run_task(spec, cfg, shared, t0):
             try:
                 batch_no += 1
                 n_hit = 0
-                if cfg["dedup"]:  # hindari komputasi redundan: lewati citra yang sudah pernah diprediksi
+                if cfg["dedup"]:  
                     with clock:
                         need = [j for j in dict.fromkeys(idx.tolist()) if j not in cache]
                     n_hit = cur - len(need)
@@ -449,7 +426,7 @@ def process_entry(spec, cfg, q, t0):
 
 
 def run_processes(specs, cfg, t0, slots):
-    """Scheduler di parent: heap berprioritas + batas proses aktif (admission control, non-preemptive)."""
+    """Scheduler di parent: prioritizez heap + batas proses aktif (admission control, non-preemptive)."""
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     pending = sorted(specs, key=lambda s: s["arrival"])
