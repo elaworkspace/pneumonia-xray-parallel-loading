@@ -124,7 +124,7 @@ def make_loader(ds, method, workers, args, shuffle):
         return ThreadedLoader(ds, args.batch_size, shuffle, workers, pin=pin)
     if method == "multiprocessing":
         return DataLoader(ds, batch_size=args.batch_size, shuffle=shuffle, num_workers=workers,
-                          pin_memory=pin, prefetch_factor=2, persistent_workers=False)
+                          pin_memory=pin, prefetch_factor=2, persistent_workers=args.persistent)
     raise ValueError(method)
 
 
@@ -190,8 +190,9 @@ class Resources:
             cpu_sys_avg_pct=float(np.mean(self.cpu)) if self.cpu else np.nan,
             cpu_sys_peak_pct=float(np.max(self.cpu)) if self.cpu else np.nan,
             cpu_proc_cores_avg=(self._proc_cpu_secs() - self.c0) / wall,  # rata2 core terpakai oleh proses (+child)
+            cpu_cores_busy_est=(float(np.mean(self.cpu)) / 100 * psutil.cpu_count()) if self.cpu else np.nan,
             cpu_user_pct=pct("user"), cpu_kernel_pct=pct("system"), cpu_iowait_pct=pct("iowait"),
-            ctx_switch_sys_per_s=(psutil.cpu_stats().ctx_switches - self.sw0) / wall,
+            ctx_switch_sys_per_s=((psutil.cpu_stats().ctx_switches - self.sw0) % 2 ** 32) / wall,
             ctx_vol_main=pc1.voluntary - self.pc0.voluntary,
             ctx_invol_main=pc1.involuntary - self.pc0.involuntary,
             rss_tree_peak_mb=max(self.rss) * mb if self.rss else np.nan,
@@ -215,7 +216,9 @@ def cpu_model():
         if platform.system() == "Darwin":
             return subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
         if platform.system() == "Windows":
-            return subprocess.check_output("wmic cpu get name", shell=True, text=True).split("\n")[1].strip()
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
     except Exception:
         pass
     return platform.processor() or "unknown"
@@ -231,6 +234,11 @@ def cgroup_cpu_limit():
 
 def storage_hint():
     try:
+        if platform.system() == "Windows":
+            return subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-PhysicalDisk | ForEach-Object {$_.FriendlyName + ' | ' + $_.MediaType}"],
+                text=True, timeout=20).strip()
         return {d.name: ("HDD" if (d / "queue/rotational").read_text().strip() == "1" else "SSD/NVMe/virtual")
                 for d in Path("/sys/block").iterdir() if (d / "queue/rotational").exists()}
     except Exception:
@@ -247,7 +255,7 @@ def system_info(args, n_train, n_test):
         "CPU": cpu_model(),
         "CPU physical cores": psutil.cpu_count(logical=False),
         "CPU logical threads": psutil.cpu_count(logical=True),
-        "CPU usable by process (affinity)": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else "n/a",
+        "CPU usable by process (affinity)": len(psutil.Process().cpu_affinity()) if hasattr(psutil.Process(), "cpu_affinity") else "n/a",
         "cgroup CPU quota (cores)": cgroup_cpu_limit(),
         "CPU max freq MHz": round(freq.max) if freq else "n/a",
         "RAM total GB": round(psutil.virtual_memory().total / 2**30, 1),
@@ -261,6 +269,7 @@ def system_info(args, n_train, n_test):
         "Framework": f"PyTorch {torch.__version__}",
         "Dataset size (train/test)": f"{n_train}/{n_test}",
         "Batch size": args.batch_size, "Epochs": args.epochs, "Image size": args.img_size,
+        "torch intra-op threads (main)": torch.get_num_threads(), "persistent_workers": args.persistent,
         "Model": args.model, "AMP": args.device == "cuda", "pin_memory": args.pin,
     }
 
@@ -381,7 +390,15 @@ def main():
     ap.add_argument("--skip_loader", action="store_true")
     ap.add_argument("--skip_train", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--torch_threads", type=int, default=1,
+                    help="torch intra-op threads di proses utama. 1 = baseline benar2 single-thread & adil "
+                         "(DataLoader worker otomatis 1). 0 = default torch (ikut jumlah core)")
+    ap.add_argument("--persistent", action="store_true", help="persistent_workers=True (hindari spawn ulang tiap epoch)")
+    ap.add_argument("--only", nargs="+", default=None,
+                    help="jalankan sebagian konfigurasi saja, mis: sequential multithreading:4 multiprocessing:2")
     args = ap.parse_args()
+    if args.torch_threads > 0:
+        torch.set_num_threads(args.torch_threads)
     args.device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 
@@ -413,6 +430,10 @@ def main():
 
     configs = [("sequential", 0)] + [("multithreading", w) for w in args.thread_workers] \
               + [("multiprocessing", w) for w in args.proc_workers]
+    if args.only:
+        keep = {(t.split(":")[0], int(t.split(":")[1]) if ":" in t else 0) for t in args.only}
+        configs = [c for c in configs if c in keep]
+        assert configs, f"--only tidak cocok dengan konfigurasi apa pun: {args.only}"
     rows, ep_rows = [], []
     for rep in range(1, args.repeats + 1):
         order = configs[:]; random.Random(args.seed + rep).shuffle(order)  # acak urutan -> kurangi bias thermal/cache
@@ -420,14 +441,25 @@ def main():
             base_row = dict(rep=rep, method=method, workers=w)
             if not args.skip_loader:
                 print(f"[rep {rep}] loader_only {method} w={w}", flush=True)
-                rows.append(dict(base_row, stage="loader_only", **run_loader_only(train_ds, method, w, args)))
+                try:
+                    rows.append(dict(base_row, stage="loader_only", status="berhasil", error="",
+                                     **run_loader_only(train_ds, method, w, args)))
+                except Exception as e:  # catat kegagalan, lanjutkan konfigurasi berikutnya
+                    print(f"    [GAGAL] {type(e).__name__}: {e}", flush=True)
+                    rows.append(dict(base_row, stage="loader_only", status="gagal", error=f"{type(e).__name__}: {e}"[:200]))
             if not args.skip_train:
                 print(f"[rep {rep}] train       {method} w={w}", flush=True)
-                row, eps = run_train(base, train_ds, test_ds, class_w, method, w, args)
-                rows.append(dict(base_row, stage="train", **row))
-                ep_rows += [dict(base_row, **e) for e in eps]
-                print(f"    total={row['total_time_s']:.1f}s thr={row['throughput_img_s']:.1f} img/s "
-                      f"wait={row['data_wait_pct']:.0f}% auc={row['test_auc']:.3f}", flush=True)
+                try:
+                    row, eps = run_train(base, train_ds, test_ds, class_w, method, w, args)
+                    rows.append(dict(base_row, stage="train", status="berhasil", error="", **row))
+                    ep_rows += [dict(base_row, **e) for e in eps]
+                    print(f"    total={row['total_time_s']:.1f}s thr={row['throughput_img_s']:.1f} img/s "
+                          f"wait={row['data_wait_pct']:.0f}% auc={row['test_auc']:.3f}", flush=True)
+                except Exception as e:
+                    print(f"    [GAGAL] {type(e).__name__}: {e}", flush=True)
+                    rows.append(dict(base_row, stage="train", status="gagal", error=f"{type(e).__name__}: {e}"[:200]))
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
             pd.DataFrame(rows).to_csv(out / "results.csv", index=False)
             pd.DataFrame(ep_rows).to_csv(out / "epochs.csv", index=False)
     print("Selesai ->", out.resolve())

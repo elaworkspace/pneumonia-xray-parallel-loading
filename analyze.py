@@ -16,7 +16,7 @@ def summarize(df):
     metrics = [c for c in df.columns if c not in ("rep", "stage", "method", "workers")
                and pd.api.types.is_numeric_dtype(df[c])]
     g = df.groupby(["method", "workers"])[metrics]
-    s = pd.concat([g.mean(), g.std().add_suffix("_std")], axis=1).reset_index()
+    s = pd.concat([g.median(), g.std().add_suffix("_std")], axis=1).reset_index()
     seq = s.loc[s.method == "sequential", "total_time_s"]
     if len(seq):
         s["speedup"] = seq.iloc[0] / s["total_time_s"]
@@ -56,7 +56,7 @@ def line_plot(s, ycol, ylabel, title, path, ideal=False):
 
 
 def stacked_wait_compute(s, path):
-    s = s.copy(); s["label"] = s.method.str[:5] + "-" + s.workers.astype(int).astype(str)
+    s = s.copy(); s["label"] = s.method.map({"sequential": "seq", "multithreading": "thread", "multiprocessing": "proc"}) + "-" + s.workers.astype(int).astype(str)
     fig, ax = plt.subplots(figsize=(9, 4.5))
     ax.bar(s.label, s.compute_s, label="compute (GPU/model)")
     ax.bar(s.label, s.data_wait_s, bottom=s.compute_s, label="waiting for data (GPU idle)")
@@ -65,7 +65,7 @@ def stacked_wait_compute(s, path):
 
 
 def usage_plot(s, path):
-    s = s.copy(); s["label"] = s.method.str[:5] + "-" + s.workers.astype(int).astype(str)
+    s = s.copy(); s["label"] = s.method.map({"sequential": "seq", "multithreading": "thread", "multiprocessing": "proc"}) + "-" + s.workers.astype(int).astype(str)
     fig, ax = plt.subplots(figsize=(9, 4.5)); x = np.arange(len(s)); w = .27
     ax.bar(x - w, s.cpu_sys_avg_pct, w, label="CPU system avg %")
     if s.gpu_util_avg_pct.notna().any():
@@ -73,6 +73,23 @@ def usage_plot(s, path):
     ax.bar(x + w, s.cpu_kernel_pct, w, label="CPU kernel-time %")
     ax.set_xticks(x); ax.set_xticklabels(s.label, rotation=45); ax.set_ylabel("%")
     ax.set_title("CPU / GPU utilisation"); ax.legend(); fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
+
+
+def _lab(s):
+    s = s.copy()
+    s["label"] = s.method.map({"sequential": "seq", "multithreading": "thread", "multiprocessing": "proc"}) + "-" + s.workers.astype(int).astype(str)
+    return s
+
+
+def mem_bars(s, c1, l1, c2, l2, title, ylabel, path):
+    s = _lab(s); x = np.arange(len(s)); w = .38
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    ax.bar(x - w / 2, s[c1], w, label=l1)
+    ax.bar(x + w / 2, s[c2], w, label=l2)
+    ax.set_xticks(x); ax.set_xticklabels(s.label, rotation=45); ax.set_ylabel(ylabel)
+    ax.set_ylim(0, max(s[c1].max(), s[c2].max()) * 1.25)
+    ax.set_title(title); ax.grid(axis="y", alpha=.3); ax.legend(ncol=2, loc="upper center")
+    fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
 
 
 def amdahl_p(speedup, n):
@@ -84,11 +101,11 @@ def main():
     a = ap.parse_args(); d = Path(a.results)
     df = pd.read_csv(d / "results.csv")
     names = dict(method="Method", workers="Workers", avg_epoch_time_s="Time/Epoch (s)", total_time_s="Total Time (s)",
-                 data_wait_pct="Data wait %", cpu_sys_avg_pct="CPU Usage %", gpu_util_avg_pct="GPU Usage %",
+                 data_wait_pct="Data wait %", cpu_sys_avg_pct="CPU Usage %", gpu_util_avg_pct="GPU Usage %", gpu_mem_peak_mb="VRAM device peak (MB)", gpu_torch_peak_mb="VRAM torch alloc (MB)",
                  throughput_img_s="Throughput (img/s)", speedup="Speedup", efficiency_pct="Efficiency %",
                  ram_peak_delta_mb="RAM peak Δ (MB)", rss_tree_peak_mb="RSS tree (MB)",
                  cpu_kernel_pct="Kernel %", cpu_iowait_pct="IOwait %", ctx_switch_sys_per_s="Ctx-switch/s",
-                 cpu_proc_cores_avg="Cores used", test_auc="AUC", test_sensitivity="Sensitivity",
+                 cpu_proc_cores_avg="Cores used (proc)", cpu_cores_busy_est="Cores busy (sys est)", test_auc="AUC", test_sensitivity="Sensitivity",
                  test_specificity="Specificity", test_acc="Acc")
     md = []
     for stage in ["train", "loader_only"]:
@@ -104,10 +121,19 @@ def main():
                   d / f"fig_{stage}_speedup.png", ideal=True)
         cols = ["method", "workers", "avg_epoch_time_s", "total_time_s", "cpu_sys_avg_pct", "gpu_util_avg_pct",
                 "throughput_img_s", "speedup", "efficiency_pct", "data_wait_pct", "ram_peak_delta_mb",
-                "rss_tree_peak_mb", "cpu_kernel_pct", "cpu_iowait_pct", "ctx_switch_sys_per_s", "cpu_proc_cores_avg"]
+                "rss_tree_peak_mb", "gpu_mem_peak_mb", "gpu_torch_peak_mb", "cpu_kernel_pct", "cpu_iowait_pct", "ctx_switch_sys_per_s", "cpu_proc_cores_avg", "cpu_cores_busy_est"]
         if stage == "train":
             stacked_wait_compute(s, d / "fig_train_wait_vs_compute.png")
             usage_plot(s, d / "fig_train_cpu_gpu_usage.png")
+            if "gpu_util_avg_pct" in s and s.gpu_util_avg_pct.notna().any():
+                line_plot(s, "gpu_util_avg_pct", "GPU utilization (%)", "GPU Utilization vs Number of Workers",
+                          d / "fig_train_gpu_util.png")
+            if "rss_tree_peak_mb" in s:
+                mem_bars(s, "rss_tree_peak_mb", "RSS total proses (MB)", "ram_peak_delta_mb", "RAM sistem peak Δ (MB)",
+                         "Penggunaan RAM per konfigurasi", "MB", d / "fig_train_ram.png")
+            if "gpu_mem_peak_mb" in s and s.gpu_mem_peak_mb.notna().any():
+                mem_bars(s, "gpu_mem_peak_mb", "VRAM terpakai device (NVML, MB)", "gpu_torch_peak_mb",
+                         "torch max_memory_allocated (MB)", "Peak VRAM per konfigurasi", "MB", d / "fig_train_vram.png")
             cols += ["test_auc", "test_sensitivity", "test_specificity", "test_acc"]
         md += [f"\n### Stage: {stage}\n", md_table(s, cols, names)]
 
