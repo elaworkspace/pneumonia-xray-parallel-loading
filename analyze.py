@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Mengolah results/results.csv -> tabel ringkasan, speedup, grafik, dan indikasi bottleneck.
-Pakai:  python analyze.py --results results
 """
 import argparse
 from pathlib import Path
