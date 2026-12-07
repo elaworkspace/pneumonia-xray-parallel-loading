@@ -1,28 +1,5 @@
 #!/usr/bin/env python3
-"""
-GSLC 3 - Operating Systems: Pengaruh Multithreading & Multiprocessing
-terhadap Performa Pipeline Deep Learning.
 
-Kasus     : Deteksi Pneumonia dari Chest X-Ray (binary: NORMAL vs PNEUMONIA)
-Dataset   : Kaggle "Chest X-Ray Images (Pneumonia)" - Paul Mooney
-            https://www.kaggle.com/datasets/paultimothymooney/chest-xray-pneumonia
-Model     : ResNet18 (transfer learning, ImageNet pretrained)
-Skenario  : sequential | multithreading (custom ThreadPool loader) |
-            multiprocessing (torch DataLoader num_workers=N)
-
-Dua stage per konfigurasi:
-  loader_only : hanya pipeline data (decode JPEG + resize + augment), tanpa model
-                -> mengisolasi efek CPU/IO/OS
-  train       : training end-to-end + evaluasi -> melihat dampak ke GPU idle
-
-Struktur dataset yang diharapkan:
-  chest_xray/train/{NORMAL,PNEUMONIA}/*.jpeg
-  chest_xray/test/{NORMAL,PNEUMONIA}/*.jpeg
-
-Contoh:
-  python benchmark.py --data_root chest_xray --epochs 3 --repeats 3
-  python benchmark.py --data_root chest_xray --max_train 800 --max_test 200 --epochs 1 --repeats 1   # smoke test
-"""
 import argparse, copy, json, multiprocessing as mp, os, platform, random, subprocess, sys, threading, time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -82,7 +59,7 @@ class CXRDataset(Dataset):
 
 
 # ----------------------------------------------------------------------------
-# Loader: multithreading (DataLoader PyTorch hanya mendukung process, jadi dibuat sendiri)
+# Loader: multithreading 
 # ----------------------------------------------------------------------------
 class ThreadedLoader:
     def __init__(self, ds, batch_size, shuffle, workers, prefetch=3, pin=False):
@@ -166,7 +143,7 @@ class Resources:
             try:
                 for q in [self.p] + self.p.children(recursive=True):
                     try:
-                        r += q.memory_info().rss  # RSS menghitung shared pages berulang -> lihat juga ram_peak_delta
+                        r += q.memory_info().rss  
                     except psutil.Error:
                         pass
             except psutil.Error:
@@ -205,7 +182,7 @@ class Resources:
 
 
 # ----------------------------------------------------------------------------
-# System info (wajib di laporan)
+# System info 
 # ----------------------------------------------------------------------------
 def cpu_model():
     try:
@@ -347,7 +324,7 @@ def run_train(base_model, train_ds, test_ds, class_w, method, workers, args):
         te = tp = time.perf_counter()
         wait = comp = 0.0; n = 0
         for x, y in loader:
-            tg = time.perf_counter(); wait += tg - tp        # waktu menunggu data (GPU idle potensial)
+            tg = time.perf_counter(); wait += tg - tp       
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
             opt.zero_grad(set_to_none=True)
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=(dev == "cuda")):
@@ -414,7 +391,7 @@ def main():
     class_w = torch.tensor(len(tr_items) / (2 * cnt), dtype=torch.float32)
     print("class counts (NORMAL, PNEUMONIA):", cnt.tolist(), "weights:", class_w.tolist())
 
-    if not args.no_warm_cache:  # samakan kondisi page cache OS untuk semua konfigurasi
+    if not args.no_warm_cache: 
         t = time.perf_counter()
         for p, _ in tr_items + te_items:
             with open(p, "rb") as f:
@@ -422,7 +399,7 @@ def main():
         print(f"page cache warmed in {time.perf_counter() - t:.1f}s")
 
     base = build_model(args.model)
-    if not args.skip_train:  # warm-up CUDA/cuDNN (tidak dicatat)
+    if not args.skip_train:  
         warm_args = copy.copy(args); warm_args.epochs = 1
         small = CXRDataset(tr_items[:args.batch_size * 3], True, args.img_size)
         run_train(base, small, CXRDataset(te_items[:args.batch_size], False, args.img_size),
